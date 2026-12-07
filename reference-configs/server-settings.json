@@ -1,0 +1,47 @@
+{
+  "//": "Known-good headless-server ~/.claude/settings.json. Annotated. TOKENS REDACTED. Comments use '//' keys; strip ALL of them before use — real settings.json is strict JSON (no // or trailing commas).",
+
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+
+  "//env": "Auth lives here, not in the shell and not in the systemd unit. The OAuth token (from `claude setup-token`) is a recognized credential when present in the env, and the settings env block is written into the process environment (verified: it even overrides a shell export). DISABLE_AUTOUPDATER stops surprise background updates on a production box.",
+  "env": {
+    "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-REDACTED",
+    "DISABLE_AUTOUPDATER": "1"
+  },
+
+  "//model": "Pin a FULL model id for reproducibility (aliases drift). opus[1m] is fine too; on current models [1m] is a no-op because opus already has 1M.",
+  "model": "claude-opus-5-5",
+
+  "//updates": "Deliberate channel + floor. Remove minimumVersion if you want to always move forward on 'stable'.",
+  "autoUpdatesChannel": "stable",
+  "minimumVersion": "2.1.336",
+
+  "cleanupPeriodDays": 365,
+
+  "//permissions": "defaultMode bypassPermissions is set here only because it takes effect from USER settings (not project/local). On a reference deployment the equivalent is passed as --permission-mode bypassPermissions on the CLI, which is more explicit/version-proof. Deny rules bite even under bypass: AskUserQuestion so a headless run can never be asked a question; .env/.credentials so secrets are never read. additionalDirectories '/' grants the box-wide file access an admin automation needs (tighten for untrusted work).",
+  "permissions": {
+    "defaultMode": "bypassPermissions",
+    "deny": [
+      "AskUserQuestion",
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(**/.credentials.json)"
+    ],
+    "allow": [],
+    "additionalDirectories": ["/"]
+  },
+
+  "//skipDangerousModePermissionPrompt": "Suppress the interactive bypass-mode confirmation so an unattended start doesn't stall on it. Recommended on an unattended box.",
+  "skipDangerousModePermissionPrompt": true,
+
+  "//plugins": "Enable only what the server actually needs (each plugin costs context + startup). Declare the marketplace in extraKnownMarketplaces.",
+  "enabledPlugins": {
+    "telegram@claude-plugins-official": true,
+    "chrome-devtools-mcp@claude-plugins-official": true
+  },
+  "extraKnownMarketplaces": {
+    "claude-plugins-official": {
+      "source": { "source": "github", "repo": "anthropics/claude-plugins-official" }
+    }
+  }
+}

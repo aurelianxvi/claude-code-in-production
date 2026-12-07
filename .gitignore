@@ -1,0 +1,16 @@
+# secrets / credentials — never commit
+*.env
+*.pem
+*.key
+.credentials.json
+settings.local.json
+
+# raw captured config / transcripts (test scaffolding, not curated knowledge)
+tests/ctx/cfg/
+
+# noise
+.DS_Store
+__pycache__/
+*.pyc
+*.bak
+*.tmp

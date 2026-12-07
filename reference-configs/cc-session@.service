@@ -1,0 +1,39 @@
+# Annotated copy of the LIVE a reference deployment systemd template unit.
+# Source: /etc/systemd/system/cc-session@.service on <SERVER_IP> (read read-only 2026-12-04).
+# This is the proven pattern for running Claude Code headless + resumed + auto-restarting as a service.
+# Install at: /etc/systemd/system/cc-session@.service   Enable: sudo systemctl enable --now cc-session@web cc-session@worker
+
+[Unit]
+Description=a reference deployment headless session %i (claude -p --resume over its inbox)
+After=network.target
+
+[Service]
+User=appuser
+# HOME must be explicit so ~/.claude (settings.json + the OAuth token) resolves under systemd.
+Environment=HOME=/home/appuser
+# CRITICAL: the login-shell PATH on this box does NOT include ~/.local/bin (verified), so `claude` would be
+# "command not found" without this line. Put ~/.local/bin first.
+Environment=PATH=/home/appuser/.local/bin:/usr/local/bin:/usr/bin:/bin
+# For a multi-account box, add: Environment=CLAUDE_CONFIG_DIR=/home/appuser/.claude/seats/%i  (its own token lives there)
+Environment=SESSION_NAME=%i
+# (a reference deployment also sets DISPLAY/PLAYWRIGHT_BROWSERS_PATH for its browser MCPs — omit if you have none.)
+WorkingDirectory=/home/appuser/%i
+
+# ExecStart runs the SUPERVISOR, not claude directly. The supervisor loops: take queued work -> run one
+# `claude -p --resume <session_id> --output-format json --permission-mode bypassPermissions --model <m>` turn ->
+# persist the new session_id -> re-queue on failure/limit. See reference-configs/supervisor-pattern.md and
+# knowledge/05-running-as-a-service.md. Swap this line for your own supervisor.
+ExecStart=/home/appuser/myapp/.venv/bin/python /home/appuser/myapp/app/session.py %i
+
+# SIGINT (not the default SIGTERM) ends the current claude turn cleanly; the supervisor catches KeyboardInterrupt
+# and exits 0, so `systemctl stop/restart` isn't recorded as a crash. SIGTERM would leave the turn unfinished.
+KillSignal=SIGINT
+TimeoutStopSec=120
+
+# Crash / OOM / limit-kill -> systemd restarts; the supervisor's recover() re-queues any in-flight work so nothing
+# is dropped. 10s backoff avoids a hot crash loop.
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

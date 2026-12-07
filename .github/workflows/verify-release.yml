@@ -1,0 +1,61 @@
+# Per-release re-verification — the mechanism that keeps this reference current.
+#
+# On a new Claude Code release (or on demand), install that exact version, run the
+# deterministic matrix against it, and fail if any row's behavior drifted from the
+# last version we verified. A drift is a finding: the job fails, a human re-confirms
+# the test, and updates MATRIX.md + the knowledge files.
+#
+# INERT until this repo has a GitHub remote + the CLAUDE_CODE_OAUTH_TOKEN secret set.
+# Nothing here runs locally; it is the template the release-watcher triggers.
+name: verify-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Claude Code version to install (blank = latest)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "17 9 * * *"        # daily safety net; the release-watcher is the real trigger
+  repository_dispatch:
+    types: [claude-release]       # a release-watcher posts here with the new version
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Claude Code
+        env:
+          REQ_VERSION: ${{ github.event.inputs.version || github.event.client_payload.version || '' }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/claude" --version || true
+          # NOTE: pinning a specific $REQ_VERSION depends on the installer supporting it;
+          # the matrix records whatever `claude --version` reports, so drift is detected
+          # regardless of how the version was selected.
+
+      - name: Run deterministic matrix + drift check
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CC_HOME: ${{ runner.temp }}/ccbattery
+        run: |
+          set -uo pipefail
+          test -n "$CLAUDE_CODE_OAUTH_TOKEN" || { echo "::error::CLAUDE_CODE_OAUTH_TOKEN secret not set"; exit 1; }
+          bash tests/overnight/run-matrix.sh
+          code=$?
+          echo "matrix exit=$code"
+          exit $code
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-jsonl
+          path: ${{ runner.temp }}/ccbattery/results/results.jsonl
+          if-no-files-found: warn

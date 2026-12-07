@@ -1,0 +1,17 @@
+[Unit]
+Description=cc headless supervisor WITH PATH (reference pattern)
+After=network.target
+[Service]
+User=appuser
+Environment=HOME=/home/appuser
+Environment=PATH=/home/appuser/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CC_BASE=/home/appuser/cc
+Environment=CC_MODEL=sonnet
+WorkingDirectory=/home/appuser/cc
+ExecStart=/usr/bin/python3 /home/appuser/cc/supervisor.py
+KillSignal=SIGINT
+TimeoutStopSec=120
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
