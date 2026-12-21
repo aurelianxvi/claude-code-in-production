@@ -1,0 +1,2 @@
+# session-id<TAB>absolute Telegram state directory; replace placeholders before use
+11111111-2222-3333-4444-555555555555	/absolute/home/.claude/channels/tg-agent-a

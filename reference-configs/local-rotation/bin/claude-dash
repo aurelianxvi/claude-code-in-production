@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Anthropic seats: quota per seat, with the sessions running on each.
+
+  claude-dash              one snapshot
+  claude-dash -w [secs]    refresh every N seconds (default 300)
+  claude-dash --no-quota   skip the API probes (instant, sessions only)
+
+Quota comes from anthropic-ratelimit-unified-* response headers on a 1-token
+call per seat -- Claude Code exposes no usage command. Session names come from
+the Terminal window titles, which carry /rename edits; the transcript's own
+aiTitle does not, so reading the file gives a stale name.
+"""
+import html, json, os, re, subprocess, sys, time, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
+sys.path.insert(0, os.path.expanduser('~/.config/anthropic'))
+from seat_registry import load as load_registry
+
+TOKENS = os.path.expanduser(os.environ.get("CTOK_FILE", "~/.config/anthropic/tokens.env"))
+HOME = os.path.expanduser("~")
+C = {"dim": "\033[2m", "b": "\033[1m", "r": "\033[31m", "y": "\033[33m",
+     "g": "\033[32m", "c": "\033[36m", "x": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+
+def sh(cmd):
+    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).stdout
+
+
+def seats():
+    return load_registry()[0]
+
+
+API_HEADERS = {"anthropic-beta": "oauth-2025-04-20", "anthropic-version": "2023-06-01"}
+_model = {"id": None}
+
+
+def haiku_models(token):
+    """All Haiku ids from /v1/models, newest first (the API's own order)."""
+    req = urllib.request.Request("https://api.anthropic.com/v1/models?limit=100",
+                                 headers=dict(API_HEADERS, Authorization="Bearer " + token))
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return [m["id"] for m in json.loads(r.read()).get("data", []) if "haiku" in m["id"]]
+    except Exception:
+        return []
+
+
+def has_quota(h):
+    return bool(h) and any(k.lower().startswith("anthropic-ratelimit-unified") for k in h)
+
+
+def latest_haiku(tokens):
+    """Newest Haiku that subscription tokens can actually probe. The API has no
+    bare 'haiku' alias (CLI only), and a brand-new Haiku can 429 OAuth tokens
+    with no quota headers, so walk the list newest-first and keep the first one
+    that answers with ratelimit headers. Re-checked every cycle, so a newer
+    Haiku is picked up as soon as it starts working."""
+    for token in tokens:
+        ids = haiku_models(token)
+        if not ids:
+            continue
+        for mid in ids:
+            h, _ = quota(token, mid)
+            if has_quota(h):
+                _model["id"] = mid
+                return mid
+            if mid == _model["id"]:
+                break               # newer ones failed; stop at last known good
+    return _model["id"] or "claude-haiku-4-5"
+
+
+def quota(token, model):
+    body = json.dumps({"model": model, "max_tokens": 1,
+                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages", data=body,
+        headers=dict(API_HEADERS, Authorization="Bearer " + token,
+                     **{"content-type": "application/json"}))
+    try:
+        with urllib.request.urlopen(req, timeout=45) as r:
+            return dict(r.headers), None
+    except urllib.error.HTTPError as e:
+        h = dict(e.headers)
+        if has_quota(h):
+            return h, None          # a 429 still reports the numbers
+        return None, "HTTP %s" % e.code
+    except Exception as e:
+        return None, str(e)[:40]
+
+
+def titles():
+    """tty -> (status glyph, session name), from Terminal's own window titles."""
+    out = {}
+    for line in sh("tmux list-panes -a -F '#{pane_tty}|#{session_name}' 2>/dev/null").splitlines():
+        if '|' in line:
+            tty, name = line.split('|', 1)
+            out[tty.replace('/dev/', '').strip()] = ('', name)
+    script = ('tell application "Terminal"\nset o to ""\nrepeat with w in windows\n'
+              'repeat with t in tabs of w\ntry\nset o to o & (tty of t) & "|" & '
+              '(custom title of t) & linefeed\nend try\nend repeat\nend repeat\nreturn o\nend tell')
+    # Pass the script as one argv element: routing it through a shell turns the
+    # embedded newlines into literal backslash-n and osascript will not parse it.
+    try:
+        raw = subprocess.run(["osascript", "-e", script], capture_output=True,
+                             text=True, timeout=15).stdout
+    except Exception:
+        raw = ""
+    for line in raw.splitlines():
+        if "|" not in line:
+            continue
+        tty, name = line.split("|", 1)
+        tty = tty.replace("/dev/", "").strip()
+        name = html.unescape(name.strip())
+        glyph = ""
+        if name and not name[0].isalnum():
+            glyph, name = name[0], name[1:].strip()
+        if name:
+            out.setdefault(tty, (glyph, name))
+    return out
+
+
+def sessions():
+    procs = {}
+    for line in sh("ps ax -o pid=,ppid=,etime=,command=").splitlines():
+        p = line.split(None, 3)
+        if len(p) == 4:
+            procs[p[0]] = (p[1], p[2], p[3])
+    def one(pid):
+        ppid, et, cmd = procs[pid]
+        tty = sh("ps -o tty= -p %s" % pid).strip()
+        if tty in ("??", ""):
+            return None
+        parent = procs.get(ppid, ("", "", ""))[2]
+        m = re.search(r"claude-as\s+(\d+)", parent)
+        cwd = sh("lsof -a -p %s -d cwd 2>/dev/null | tail -1 | awk '{print $NF}'" % pid).strip()
+        return {"pid": pid, "tty": tty, "seat": int(m.group(1)) if m else None,
+                "up": et, "cwd": cwd.replace(HOME, "~") or "?"}
+    pids = [pid for pid, (_, _, cmd) in procs.items()
+            if os.path.basename(cmd.split()[0] if cmd.split() else "") == "claude"]
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        return [r for r in ex.map(one, pids) if r]
+
+
+def bar(frac, w=12):
+    try:
+        n = max(0, min(w, round(float(frac) * w)))
+    except Exception:
+        return " " * w
+    col = C["r"] if float(frac) >= .85 else C["y"] if float(frac) >= .6 else C["g"]
+    return col + "#" * n + C["dim"] + "." * (w - n) + C["x"]
+
+
+def when(ts):
+    try:
+        d = int(ts) - time.time()
+    except Exception:
+        return "?"
+    if d < 0:
+        return "now"
+    h, m = divmod(int(d) // 60, 60)
+    return "%dh%02dm" % (h, m) if h else "%dm" % m
+
+
+def render(do_quota=True):
+    sts = seats()
+    model, quotas = None, {}
+    with ThreadPoolExecutor(max_workers=len(sts) + 2) as ex:
+        f_tls, f_sess = ex.submit(titles), ex.submit(sessions)
+        if do_quota:
+            model = latest_haiku([sts[n]["token"] for n in sorted(sts)])
+            futs = {n: ex.submit(quota, sts[n]["token"], model) for n in sts}
+            quotas = {n: f.result() for n, f in futs.items()}
+        tls, sess = f_tls.result(), f_sess.result()
+    print("%s  Anthropic seats%s   %s%s%s%s\n" % (C["b"], C["x"], C["dim"], time.strftime("%a %H:%M"),
+          "   probe: " + model if model else "", C["x"]))
+    for n in sorted(sts):
+        label = sts[n]["label"] or "(no label)"
+        label = sts[n].get("email", label)
+        head = "  %sseat %d%s  %s%-30s%s" % (C["b"], n, C["x"], C["c"], label[:30], C["x"])
+        head += "  " + sts[n].get("tier", "tier unknown")
+        if do_quota:
+            h, err = quotas[n]
+            if err:
+                head += "  %s%s%s" % (C["r"], err, C["x"])
+            else:
+                g = lambda k: h.get("anthropic-ratelimit-unified-" + k, "")
+                u5, u7, s7 = g("5h-utilization"), g("7d-utilization"), g("7d-status")
+                # A window can be absent from the headers (e.g. no 5h window
+                # open on that seat) -- show a dash instead of crashing.
+                pct = lambda u: "%3.0f%%" % (float(u) * 100) if u else "   —"
+                rs = lambda k: when(g(k)) if g(k) else "—"
+                head += ("  5h %s %s   week %s %s%s   resets %s / %s"
+                         % (bar(u5), pct(u5), bar(u7), pct(u7),
+                            "" if s7 in ("allowed", "") else C["r"] + " !" + C["x"],
+                            rs("5h-reset"), rs("7d-reset")))
+        print(head)
+        mine = [s for s in sess if s["seat"] == n]
+        if not mine:
+            print("      %s(no sessions)%s" % (C["dim"], C["x"]))
+        for s in sorted(mine, key=lambda r: r["tty"]):
+            glyph, name = tls.get(s["tty"], ("", "(unnamed)"))
+            print("      %-8s %s %-38s %-30s %s%s%s"
+                  % (s["tty"], glyph or " ", name[:38], s["cwd"][:30], C["dim"], s["up"], C["x"]))
+        print()
+    orphan = [s for s in sess if s["seat"] not in sts]
+    if orphan:
+        print("  %sunregistered / unpinned%s  %s(credential attribution unknown; inspect before moving)%s"
+              % (C["b"], C["x"], C["dim"], C["x"]))
+        for s in orphan:
+            glyph, name = tls.get(s["tty"], ("", "(unnamed)"))
+            print("      %-8s %s %-38s %-30s %s%s%s"
+                  % (s["tty"], glyph or " ", name[:38], s["cwd"][:30], C["dim"], s["up"], C["x"]))
+        print()
+
+
+def main():
+    args = sys.argv[1:]
+    do_quota = "--no-quota" not in args
+    if "-w" in args or "--watch" in args:
+        i = args.index("-w") if "-w" in args else args.index("--watch")
+        every = int(args[i + 1]) if len(args) > i + 1 and args[i + 1].isdigit() else 300
+        try:
+            while True:
+                sys.stdout.write("\033[H\033[2J")
+                render(do_quota)
+                print("  %srefreshing every %ds — Ctrl-C to stop%s" % (C["dim"], every, C["x"]))
+                time.sleep(every)
+        except KeyboardInterrupt:
+            pass
+    else:
+        render(do_quota)
+
+
+if __name__ == '__main__':
+    main()

@@ -80,8 +80,8 @@ Observations from the claude.ai account console, applicable to any Team org:
   with its own OAuth token(s). That is the physical basis of the multi-seat pool above.
 - **Prompt cache is ORG/workspace-scoped, not per-token (VERIFIED, battery).** Rotating the token mid-session to a
   *different account in the same org* kept the warm cache (cache_read held ~18.5k; creation collapsed to ~21). So
-  rotating across same-org seats costs nothing in cache terms. A true cross-ORG rotation (into an account in a
-  *different* org) is the only case that would cold-start the cache.
+  the tested same-org swap did not itself invalidate the shared prefix. This does not guarantee every swap is
+  cache-warm: TTL expiry or a changed prefix can miss too. A different org does not share this cache boundary.
 - **Seat tiers can be mixed within an org** (affects limits): different members may be on different plan tiers, which
   likely carry different 5h/7d quotas (see 08-). Don't assume a pool is homogeneous.
 - **Overage setting matters:** if an org has usage credits/overage disabled, sessions stay on the normal ~1h
@@ -108,14 +108,33 @@ There is **no built-in token rotator**. A working pattern:
    Full capture + event shape in 08-model-selection-and-limits.md.
 3. **Option A (wait):** sleep until `reset + ~120s`, retry the same (un-dropped) work. An always-on session
    supervisor can simply wait rather than rotate.
-4. **Option B (rotate):** switch `CLAUDE_CODE_OAUTH_TOKEN` to the next account's token (or switch `CLAUDE_CONFIG_DIR`
-   to the next seat) and retry immediately. Use this when you have spare seats and can't wait for the reset.
+4. **Option B (rotate):** stop the old attempt, select another account's config directory, and start a **fresh**
+   `claude` process with the same `--resume` ID and explicit `--settings` credential pin. Merely changing a shell
+   `CLAUDE_CODE_OAUTH_TOKEN` can be shadowed by settings; it does not update an already-running interactive process.
+   Use this when spare seats are available and waiting is unsuitable. Share the conversation's `projects/`
+   history store across config directories while keeping credentials and login identity private to each seat.
 
 Either way: **put the work items back and never drop them** on a limit stop (re-queue on failure).
 
-> A rotation helper typically keeps the pool in a mode-600 file (one `export CLAUDE_CODE_OAUTH_TOKEN=…` per account)
-> and rewrites the `env.CLAUDE_CODE_OAUTH_TOKEN` value in the active `settings.json` when switching. Keep the pool
-> file out of any web-served directory and readable only by the service user.
+> Keep the credential pool and per-seat pins private (0600). Prefer selecting a prepared seat config over rewriting
+> a settings file used by another live session. Multiple credentials for one account share its quota. Keep secret
+> files outside repositories and web-served directories; snapshots/journals can also contain private conversation data.
+
+### Two execution modes, two supervisors
+
+- **Linux/headless:** [supervisor-pattern.md](../reference-configs/supervisor-pattern.md) uses fresh `-p` processes,
+  machine-readable reset epochs, a single-writer lock and bounded per-seat cooldowns. Its executable
+  [parsing/selection helpers](../reference-configs/rate_limit.py) have offline regression tests; the sketch still
+  needs an application queue/prompt/delivery adapter.
+- **macOS/interactive:** [local-rotation/](../reference-configs/local-rotation/) ships the sanitized local supervisor,
+  registry tools, setup instructions and isolated tests. It combines a structured transcript quota error with a
+  live quota probe, preserves the conversation/draft and Telegram bridge, and defers ambiguous handoffs. It is
+  field-tested behavior with version-sensitive integration points, not a built-in Claude feature.
+
+Do not treat a generic 429, authentication error, or UI prompt as proof of subscription exhaustion. With no
+healthy candidate, wait/back off. A same-org cache observation is not a guarantee of permanent cache warmth:
+TTL expiry or changed prompt inputs can still cause a miss. A supervisor must also avoid replaying completed
+external effects; queueing and transcript recovery do not provide exactly-once execution.
 
 ## apiKeyHelper (alternative for rotating creds)
 

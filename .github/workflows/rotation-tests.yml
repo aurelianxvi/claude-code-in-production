@@ -1,0 +1,55 @@
+name: rotation-regressions
+
+on:
+  pull_request:
+    paths:
+      - 'reference-configs/**'
+      - 'tests/test-limit-parser.py'
+      - 'tests/test-rotation-reference.py'
+      - '.github/workflows/rotation-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'reference-configs/**'
+      - 'tests/test-limit-parser.py'
+      - 'tests/test-rotation-reference.py'
+      - '.github/workflows/rotation-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: oven-sh/setup-bun@v2
+      - name: Ensure tmux is available
+        shell: bash
+        run: |
+          if ! command -v tmux >/dev/null; then
+            if [ "$RUNNER_OS" = Linux ]; then
+              sudo apt-get update
+              sudo apt-get install -y tmux
+            else
+              brew install tmux
+            fi
+          fi
+      - name: Structured headless rotation helpers
+        run: python tests/test-rotation-reference.py
+      - name: Local interactive supervisor and registry
+        run: |
+          python reference-configs/local-rotation/tests/test_rotation.py
+          python reference-configs/local-rotation/tests/test_seat_registry.py
+          python reference-configs/local-rotation/tests/test_installation.py
+      - name: Telegram journal (no bot or network)
+        run: bun test reference-configs/local-rotation/tests/telegram-journal.test.ts

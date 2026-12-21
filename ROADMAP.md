@@ -65,3 +65,13 @@ A tool that ships multiple times a week needs the matrix re-run against every ne
 - ⬜ Remaining: wire a release-watcher to post the `claude-release` dispatch; a human-readable
   `knowledge/CHANGES-BY-VERSION.md` populated the first time a drift is caught; pin an exact version in the installer
   step if/when the installer supports it.
+
+
+## Local interactive rotation reference (2026-12-21)
+
+Published separately from the Linux headless pattern under `reference-configs/local-rotation/`.
+The deployed macOS baseline completed live quota-triggered account handoffs and Telegram replies;
+portable code has credential-free decision/process/installer tests. CI is configured on Linux/macOS.
+Remaining: fresh-install live-provider qualification on other machines/CLI releases, future Telegram
+plugin-layout compatibility, and formal delivery/idempotency guarantees. Raw non-tmux sessions and
+ambiguous/unsafe handoffs remain outside automatic coverage. No exactly-once external-effect claim.

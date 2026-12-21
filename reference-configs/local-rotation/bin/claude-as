@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Run a Claude Code session pinned to a specific seat token.
+#
+#   claude-as 2                 interactive session on local seat 2
+#   claude-as 2 -p "..."        one-shot on local seat 2
+#   claude-as                   list seats
+#
+# Uses a per-seat CLAUDE_CONFIG_DIR because settings.json outranks the process
+# environment: exporting CLAUDE_CODE_OAUTH_TOKEN alone does NOT override the
+# token pinned in ~/.claude/settings.json.
+set -euo pipefail
+
+TOKENS="${CTOK_FILE:-$HOME/.config/anthropic/tokens.env}"
+BUILD="$HOME/.config/anthropic/claude-seat-home"
+
+if [ $# -eq 0 ]; then
+  "$HOME/.local/bin/claude-tokens" list
+  echo "usage: claude-as <seat> [claude args...]"
+  exit 0
+fi
+
+seat="$1"; shift
+[[ "$seat" =~ ^[0-9]+$ ]] || { echo "claude-as: seat must be a number" >&2; exit 1; }
+home="$("$BUILD" "$seat")"
+label="$(sed -nE "s/^[[:space:]]*label-0*$((10#$seat))[[:space:]]*:[[:space:]]*//p" "$TOKENS")"
+echo "  [claude-as: seat $seat${label:+ · $label} · config $home]" >&2
+
+# Do NOT exec: keeping this wrapper alive as the parent process is what makes the
+# seat visible from outside. A running session's CLAUDE_CONFIG_DIR cannot be read
+# from the environment (macOS hides it) and the overlay is symlinks, so every open
+# file resolves back to the shared dir -- `ps` showing "claude-as <seat>" as the
+# parent is the only reliable signal.
+LOG="$HOME/.config/anthropic/seat-sessions.log"
+printf '%s\tSTART\tseat=%s\tlabel=%s\tpid=%s\tcwd=%s\n' \
+  "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$seat" "${label:-?}" "$$" "$PWD" >> "$LOG"
+trap 'printf "%s\tEXIT \tseat=%s\tpid=%s\tcwd=%s\n" "$(date "+%Y-%m-%dT%H:%M:%S%z")" "$seat" "$$" "$PWD" >> "$LOG"' EXIT
+
+# --settings: launched from ~, Claude Code loads ~/.claude/settings.json (pinned
+# to the default token) as project settings, which outrank the seat's own
+# settings.json. Command-line settings outrank project settings.
+# Telegram bots: if this resumes a session listed in ~/.claude/channels/sessions.tsv,
+# re-attach its bot (state dir + --channels) so a seat move doesn't silently cut it off.
+MAP="$HOME/.claude/channels/sessions.tsv"
+prev=""; sid=""
+for a in "$@"; do [ "$prev" = "--resume" ] || [ "$prev" = "-r" ] && sid="$a"; prev="$a"; done
+if [ -n "$sid" ] && [ -f "$MAP" ]; then
+  tg="$(awk -F'\t' -v s="$sid" '$1==s{print $2}' "$MAP")"
+  if [ -n "$tg" ]; then
+    export TELEGRAM_STATE_DIR="$tg"
+    case " $* " in *" --channels "*) ;; *) set -- "$@" --channels plugin:telegram@claude-plugins-official ;; esac
+    echo "  [claude-as: telegram bot re-attached from $tg]" >&2
+  fi
+fi
+
+env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR="$home" claude --settings "$home/seat-pin.json" "$@"

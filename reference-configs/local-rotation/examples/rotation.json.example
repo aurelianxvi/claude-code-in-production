@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "interval_seconds": 30,
+  "retry_seconds": 300,
+  "max_utilization": 0.9,
+  "probe_model": "REPLACE_WITH_AN_OAUTH_COMPATIBLE_MODEL_ID",
+  "sessions": [],
+  "discover_tmux_sessions": true
+}

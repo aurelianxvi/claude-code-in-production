@@ -14,3 +14,16 @@ __pycache__/
 *.pyc
 *.bak
 *.tmp
+
+# Private runtime state for rotation tools (examples use .example suffixes)
+**/tokens.env
+**/seats.json
+**/rotation.json
+**/rotation-state.json
+**/rotation-inbound.jsonl
+**/rotation.pid
+**/rotation.lock
+**/rotation*.log
+**/handoffs/
+**/members-*.csv
+.config/anthropic/
