@@ -21,6 +21,14 @@ install**, and the test harness ships with it. Don't trust it — run it.
 - **[`reference-configs/`](reference-configs/)** — annotated settings.json / systemd units / supervisor loops
   that actually work.
 
+## Token rotation
+
+The [authentication chapter](knowledge/02-authentication-and-tokens.md) explains the account pool and credential
+precedence. Use the [corrected headless pattern](reference-configs/supervisor-pattern.md) for Linux supervisors,
+or the [local interactive reference](reference-configs/local-rotation/) for macOS tmux sessions and Telegram.
+The latter includes sanitized tools, an installer that defaults to disabled, and offline/process regression tests.
+Neither is a built-in Claude rotator; see their coverage and recovery limits before deployment.
+
 ## The divergences that matter (where reality ≠ the docs)
 
 Tested on Claude Code 2.1.336 / 2.1.337:

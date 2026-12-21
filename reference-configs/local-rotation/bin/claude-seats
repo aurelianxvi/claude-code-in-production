@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Show which Claude Code session is on which Anthropic seat.
+
+A running session's CLAUDE_CONFIG_DIR is not readable from outside (macOS hides
+the environment; the seat overlay is symlinks so open files resolve to the shared
+dir). Sessions started with `claude-as N` keep that wrapper as their parent, which
+is the only reliable external signal.
+"""
+import os, re, subprocess
+
+def sh(cmd):
+    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).stdout
+
+procs = {}
+for line in sh("ps ax -o pid=,ppid=,etime=,command=").splitlines():
+    parts = line.split(None, 3)
+    if len(parts) < 4:
+        continue
+    pid, ppid, et, cmd = parts
+    procs[pid] = (ppid, et, cmd)
+
+home = os.path.expanduser("~")
+rows = []
+for pid, (ppid, et, cmd) in procs.items():
+    base = cmd.split()[0]
+    if os.path.basename(base) != "claude":
+        continue
+    parent = procs.get(ppid, ("", "", ""))[2]
+    m = re.search(r"claude-as\s+(\d+)", parent)
+    seat = f"seat {int(m.group(1)):02d}" if m else "shared"
+    cwd = sh(f"lsof -a -p {pid} -d cwd 2>/dev/null | tail -1 | awk '{{print $NF}}'").strip()
+    rows.append((et, cwd.replace(home, "~"), seat))
+
+toks = {}
+for line in open(os.path.expanduser("~/.config/anthropic/tokens.env")):
+    m = re.match(r"\s*label-0*(\d+)\s*:\s*(.+)", line)
+    if m:
+        toks[f"seat {int(m.group(1)):02d}"] = m.group(2).strip()
+
+print(f"  {'UP':<10} {'CWD':<28} SEAT")
+for et, cwd, seat in sorted(rows, key=lambda r: r[2]):
+    label = toks.get(seat, "unregistered seat") if seat != "shared" else "unpinned; credential unknown"
+    print(f"  {et:<10} {cwd:<28} {seat}  {label}")
+
+log = os.path.expanduser("~/.config/anthropic/seat-sessions.log")
+if os.path.exists(log):
+    tail = sh(f"tail -4 {log}").strip()
+    if tail:
+        print("\n  recent launches:")
+        for l in tail.splitlines():
+            print("   ", l)

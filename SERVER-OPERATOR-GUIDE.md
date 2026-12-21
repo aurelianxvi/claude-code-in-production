@@ -23,9 +23,12 @@ in brackets, e.g. `[02]` → `knowledge/02-authentication-and-tokens.md`.
   **Refused** for Remote Control and any account-scope op ("requires a full-scope login token") — those need an
   interactive `claude auth login`. Don't plan server automation around them. `[02][11 §3.0a]`
 - `ANTHROPIC_API_KEY` outranks the OAuth token for `-p`. A **dead token fails loud** (`is_error:true`,
-  `api_error_status:401`) → detect and rotate. `[02][12]`
-- **Token pool:** rotate between accounts **in the same org** → independent 5-hour quotas **and** the prompt cache
-  stays warm (cache is **org-scoped**). `[02]`
+  `api_error_status:401`) → identify/quarantine the credential or apply a separate auth-failover policy; do not classify it as exhausted quota. `[02][12]`
+- **Token pool:** distinct accounts have separate account quotas; multiple tokens on one account share quota.
+  Same-org swaps retained cache in the recorded test, but TTL/prefix changes can still miss. `[02]`
+- **A rotation must select the effective credential:** on the next fresh process, pass the selected seat's
+  `CLAUDE_CONFIG_DIR` and explicit `--settings`; shell-only changes may lose to settings. Share resume history,
+  keep one writer, and do not rewrite another live session's credential pin. `[02]`
 
 ## 3. Headless I/O — gate on the right fields
 - Invoke: `claude -p --output-format stream-json --verbose …`. `[12]`
@@ -71,3 +74,6 @@ in brackets, e.g. `[02]` → `knowledge/02-authentication-and-tokens.md`.
 ---
 **Full reference:** `knowledge/INDEX.md` · **Proof:** `tests/MATRIX.md` · **Stay current:** `CHANGES-BY-VERSION.md`
 and the re-run harness (`tests/overnight/run-matrix.sh` + `tests/version-delta.py`).
+
+For the separate macOS interactive tmux/Telegram deployment, see [local-rotation](reference-configs/local-rotation/).
+Its quota-triggered shutdown/recovery guards differ from this Linux headless service pattern.

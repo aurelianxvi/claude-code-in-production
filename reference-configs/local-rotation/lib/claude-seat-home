@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Build or refresh a per-seat CLAUDE_CONFIG_DIR overlay.
+#
+# Claude Code resolves CLAUDE_CODE_OAUTH_TOKEN from settings.json in preference
+# to the process environment, so an env var alone cannot pin a session to a
+# seat. Giving the session its own config dir -- holding its own settings.json
+# and credentials, with everything else symlinked back to ~/.claude -- is the
+# only way to run two seats at once. Projects, history and plugins stay shared,
+# so transcripts and sessions are not split across seats.
+set -euo pipefail
+
+CLAUDE_HOME="${CLAUDE_HOME_REAL:-$HOME/.claude}"
+TOKENS="${CTOK_FILE:-$HOME/.config/anthropic/tokens.env}"
+seat="$(printf '%02d' "$((10#${1:?usage: claude-seat-home N}))")"
+token="$(sed -nE "s/^[[:space:]]*token-0*$((10#$seat))[[:space:]]*:[[:space:]]*//p" "$TOKENS" | tr -d "\"' \r")"
+[ -n "$token" ] || { echo "claude-seat-home: no token-$seat in $TOKENS" >&2; exit 1; }
+dir="$CLAUDE_HOME/seats/$seat"
+mkdir -p "$dir"
+
+# Private to the seat: its credential, and anything holding per-login state.
+private='^(settings\.json|seat-pin\.json|settings\.local\.json|\.credentials\.json|seats|\.DS_Store|daemon.*|.*\.lock)$'
+
+for link in "$dir"/* "$dir"/.[!.]*; do
+  [ -L "$link" ] && [ ! -e "$link" ] && rm -f "$link"
+done
+
+n=0
+while IFS= read -r entry; do
+  [[ "$entry" =~ $private ]] && continue
+  target="$CLAUDE_HOME/$entry"; link="$dir/$entry"
+  [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ] && { n=$((n+1)); continue; }
+  if [ -e "$link" ] && [ ! -L "$link" ]; then
+    echo "claude-seat-home: refusing to replace existing seat data: $link" >&2
+    exit 1
+  fi
+  [ ! -L "$link" ] || rm -f "$link"
+  ln -s "$target" "$link"; n=$((n+1))
+done < <(cd "$CLAUDE_HOME" && ls -A)
+
+# The seat's own settings.json: inherit the shared one, override the token.
+python3 - "$CLAUDE_HOME/settings.json" "$dir/settings.json" "$TOKENS" "$seat" <<'PYEOF'
+import json, os, re, sys
+src, dst, token_file, number = sys.argv[1:5]
+rows = re.findall(r"^\s*token-0*(\d+)\s*:\s*(.+)$", open(token_file).read(), re.M)
+matches = [v.strip().strip("\"'") for n, v in rows if int(n) == int(number)]
+if len(matches) != 1:
+    raise SystemExit("Expected one credential for the selected seat")
+tok = matches[0]
+try:
+    d = json.load(open(src))
+except FileNotFoundError:
+    d = {}
+except (ValueError, OSError):
+    raise SystemExit("Shared settings are invalid/unreadable; refusing to drop their rules")
+d.setdefault("env", {})["CLAUDE_CODE_OAUTH_TOKEN"] = tok
+for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+    d["env"].pop(key, None)
+# Preserve a model the seat already chose: the shared config's model belongs to
+# the default token, and propagating it would silently move this seat off the
+# model it was set up for.
+try:
+    prev = json.load(open(dst))
+    if prev.get("model"):
+        d["model"] = prev["model"]
+except Exception:
+    pass
+json.dump(d, open(dst, "w"), indent=2)
+open(dst, "a").write("\n")
+os.chmod(dst, 0o600)
+# Same token as a --settings file: command-line settings outrank project
+# settings, and launching from ~ makes ~/.claude/settings.json (pinned to the
+# default token by ctok) load as *project* settings, which beat this seat's.
+pin = os.path.join(os.path.dirname(dst), "seat-pin.json")
+# --settings outranks every other source, so the pin carries the shared env too.
+# Leaving it token-only made a setting like CLAUDE_CODE_STOP_HOOK_BLOCK_CAP rely
+# on merge semantics instead of being stated at the highest precedence.
+pin_env = dict(d.get("env") or {})
+pin_env["CLAUDE_CODE_OAUTH_TOKEN"] = tok
+json.dump({"env": pin_env}, open(pin, "w"), indent=2)
+os.chmod(pin, 0o600)
+PYEOF
+
+# Claude Code looks for .claude.json inside CLAUDE_CONFIG_DIR, but the real one
+# lives in $HOME. Link it so seats share the project list and onboarding state.
+# .claude.json holds oauthAccount, userID and subscription state -- per-login
+# identity, not shared config. Symlinking every seat to one file meant whichever
+# session ran last overwrote the recorded account, so a seat's identity was
+# unattributable and two seats on different accounts reported the same one.
+# Give each seat its own copy, seeded once from the shared file so the 40-odd
+# tracked projects carry over, then let it diverge per account.
+if [ -L "$dir/.claude.json" ]; then
+  rm -f "$dir/.claude.json"
+fi
+if [ ! -e "$dir/.claude.json" ] && [ -e "$HOME/.claude.json" ]; then
+  cp "$HOME/.claude.json" "$dir/.claude.json"
+  chmod 600 "$dir/.claude.json"
+fi
+
+chmod 700 "$dir"
+printf '%s\n' "$dir"
+[ -t 1 ] && echo "  seat $seat: $n shared entries linked; settings.json pinned to token-$seat" >&2
+exit 0

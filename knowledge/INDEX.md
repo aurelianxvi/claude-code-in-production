@@ -39,6 +39,14 @@ not confirmed is marked `[UNVERIFIED]`.
 
 **Draft status (2026-12-04):** Files 11–13 were built from the official docs + `--help` + captured outputs by research agents and are tagged per claim (`[DOC]`/`[HELP]`/`[CAPTURED]`/`[UNKNOWN]`). Treat `[DOC]`/`[UNKNOWN]` claims as not-yet-empirically-verified. The **verified-this-session** findings are in `tests/MATRIX.md` (M7, M8) and `tests/ctx/*findings.md`. Empirical verification pass of 11–13's open items is ongoing.
 
+## Rotation implementations
+
+- [Linux/headless supervisor](../reference-configs/supervisor-pattern.md): structured quota events, explicit
+  per-seat settings on each fresh process, shared resume history and bounded cooldowns.
+- [Local interactive supervisor](../reference-configs/local-rotation/): macOS launchd/tmux + Telegram reference,
+  sanitized code/configuration, deployment notes and credential-free process tests. This is a separate mode,
+  not an endorsement of interactive tmux for unattended Linux server jobs.
+
 ## The one-paragraph answer (if you read nothing else)
 
 Run Claude Code on a server as `claude -p --resume <session-id> --output-format json --permission-mode bypassPermissions`

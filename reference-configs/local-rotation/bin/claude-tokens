@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Inventory, reconciliation and diagnostics for local Claude Code seats."""
+import argparse
+import datetime
+import getpass
+import json
+import os
+from pathlib import Path
+import subprocess
+import shutil
+import sys
+
+sys.path.insert(0, str(Path.home() / '.config/anthropic'))
+from seat_registry import ROOT, TOKEN_FILE, atomic_write, inventory_text, load, sync_members
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='command')
+    sub.add_parser('list')
+    sync = sub.add_parser('sync', help='Reconcile account metadata and regenerate inventory')
+    sync.add_argument('--members', type=Path)
+    sub.add_parser('doctor', help='Check registry, default and credential pins without API calls')
+    default = sub.add_parser('default', help='Select default credential for future unpinned sessions')
+    default.add_argument('seat', type=int, nargs='?')
+    default.add_argument('--off', action='store_true')
+    register = sub.add_parser('register', help='Add or replace a credential; secret entered privately')
+    register.add_argument('email')
+    sub.add_parser('check', help='Run live quota/auth checks via claude-dash')
+    a = p.parse_args()
+    if a.command == 'check':
+        return subprocess.call([str(Path.home() / '.local/bin/claude-dash')])
+    if a.command == 'sync' and a.members:
+        sync_members(a.members)
+    seats, meta = load()
+    if a.command == 'register':
+        import csv
+        import re
+        with Path(meta['member_source']).open(encoding='utf-8-sig', newline='') as f:
+            members = {r['Email'].lower(): r for r in csv.DictReader(f)}
+        email = a.email.strip().lower()
+        if email not in members or members[email]['Status'] != 'Active':
+            raise ValueError('Account is not active in the reconciled export; refresh export first')
+        tok = getpass.getpass('OAuth token (hidden): ')
+        if not re.fullmatch(r'sk-ant-oat01-[A-Za-z0-9_-]+', tok):
+            raise ValueError('Invalid credential format')
+        target = next((n for n, r in seats.items() if r['email'] == email), max([0, *seats, *(int(n) for n in meta.get('retired_seats', {}))]) + 1)
+        if any(r['token'] == tok and n != target for n, r in seats.items()):
+            raise ValueError('Credential already belongs to another seat')
+        backup = ROOT / 'backups' / ('tokens.env.' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        shutil.copy2(TOKEN_FILE, backup)
+        os.chmod(backup, 0o600)
+        text = TOKEN_FILE.read_text()
+        if target in seats:
+            text = re.sub(rf'^token-0*{target}:.*$', lambda m: f'token-{target:02d}: {tok}', text, flags=re.M)
+        else:
+            text = text.rstrip() + f'\ntoken-{target:02d}: {tok}\nlabel-{target:02d}: {email}\n'
+        atomic_write(TOKEN_FILE, text)
+        sync_members(meta['member_source'])
+        subprocess.run([str(ROOT / 'claude-seat-home'), str(target)], check=True, stdout=subprocess.DEVNULL)
+        seats, meta = load()
+        atomic_write(ROOT / 'INVENTORY.txt', inventory_text(seats, meta))
+        active = ROOT / 'active'
+        if active.exists() and active.read_text().strip() == str(target):
+            subprocess.run([sys.argv[0], 'default', str(target)], check=True)
+        print(f'Registered seat {target}: {email}. Run claude-tokens check for live authentication.')
+        return 0
+    if a.command in (None, 'list', 'sync'):
+        text = inventory_text(seats, meta)
+        if a.command == 'sync':
+            atomic_write(ROOT / 'INVENTORY.txt', text)
+        print(text)
+        return 0
+    active = ROOT / 'active'
+    if a.command == 'default':
+        if a.off:
+            settings = Path.home() / '.claude/settings.json'
+            data = json.loads(settings.read_text()) if settings.exists() else {}
+            settings.parent.mkdir(parents=True, exist_ok=True)
+            data.get('env', {}).pop('CLAUDE_CODE_OAUTH_TOKEN', None)
+            atomic_write(settings, json.dumps(data, indent=2) + '\n')
+            active.unlink(missing_ok=True)
+            print('Default OAuth override disabled')
+            return 0
+        if a.seat is None:
+            print('Default seat:', active.read_text().strip() if active.exists() else 'none')
+            return 0
+        if a.seat not in seats:
+            raise ValueError('Unknown or retired seat')
+        settings = Path.home() / '.claude/settings.json'
+        data = json.loads(settings.read_text()) if settings.exists() else {}
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        data.setdefault('env', {})['CLAUDE_CODE_OAUTH_TOKEN'] = seats[a.seat]['token']
+        atomic_write(settings, json.dumps(data, indent=2) + '\n')
+        atomic_write(active, str(a.seat) + '\n')
+        print(f"Default seat: {a.seat} — {seats[a.seat]['email']} (future sessions)")
+        return 0
+    errors = []
+    if set(map(int, meta.get('seats', {}))) != set(seats):
+        errors.append('Account metadata does not match registry seats')
+    try:
+        n = int(active.read_text().strip())
+        if n not in seats:
+            errors.append('Default points to an unknown or retired seat')
+        else:
+            shared = json.loads((Path.home() / '.claude/settings.json').read_text())
+            if shared.get('env', {}).get('CLAUDE_CODE_OAUTH_TOKEN') != seats[n]['token']:
+                errors.append('Shared settings credential differs from default seat')
+    except (ValueError, OSError):
+        errors.append('Default seat cannot be read')
+    for n, row in seats.items():
+        for name in ('settings.json', 'seat-pin.json'):
+            f = Path.home() / f'.claude/seats/{n:02d}' / name
+            try:
+                d = json.loads(f.read_text())
+                if d.get('env', {}).get('CLAUDE_CODE_OAUTH_TOKEN') != row['token']:
+                    errors.append(f'Seat {n}: {name} credential mismatch')
+                if f.stat().st_mode & 0o077:
+                    errors.append(f'Seat {n}: {name} is not private')
+            except (OSError, ValueError):
+                errors.append(f'Seat {n}: {name} missing or invalid')
+    if TOKEN_FILE.stat().st_mode & 0o077:
+        errors.append('Credential registry is not private')
+    policy = ROOT / 'rotation.json'
+    rotation = json.loads(policy.read_text()).get('enabled', False) if policy.exists() else False
+    if rotation:
+        from seat_rotation import process_table
+        try:
+            pid = int((ROOT / 'rotation.pid').read_text().strip())
+        except (OSError, ValueError):
+            pid = None
+        argv = process_table().get(pid, {}).get('argv', [])
+        if 'watch' not in argv or not any(Path(arg).name == 'claude-rotate' for arg in argv):
+            errors.append('Rotation is enabled but its watcher is not running')
+    print(f"{len(seats)} registered accounts; automatic rotation is {'enabled' if rotation else 'disabled'}.")
+    for err in errors:
+        print('ERROR:', err)
+    print('PASS: registry, account metadata, default and seat pins agree.' if not errors else 'Configuration needs repair.')
+    return 1 if errors else 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, KeyError) as e:
+        print('claude-tokens:', e, file=sys.stderr)
+        sys.exit(1)
